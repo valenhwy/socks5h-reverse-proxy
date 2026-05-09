@@ -87,6 +87,8 @@
         "Authorization": "Bearer ${OPENAI_API_KEY}"
       },
       "header_mode": "override",
+      "debug_header": "X-SRP-Debug-IP",
+      "debug_header_value": "1",
       "timeout_ms": 120000,
       "streaming_idle_timeout_ms": 300000,
       "max_concurrent_requests": 512,
@@ -105,6 +107,8 @@
         "x-goog-api-key": "${GEMINI_API_KEY}"
       },
       "header_mode": "override",
+      "debug_header": "X-SRP-Debug-IP",
+      "debug_header_value": "1",
       "timeout_ms": 120000,
       "streaming_idle_timeout_ms": 300000,
       "max_concurrent_requests": 512,

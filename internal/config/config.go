@@ -87,6 +87,8 @@ type RouteConfig struct {
 	AllowedPathPrefixes    []string          `json:"allowed_path_prefixes"`
 	Headers                map[string]string `json:"headers"`
 	HeaderMode             string            `json:"header_mode"`
+	DebugHeader            string            `json:"debug_header"`
+	DebugHeaderValue       string            `json:"debug_header_value"`
 	TimeoutMS              int               `json:"timeout_ms"`
 	StreamingIdleTimeoutMS int               `json:"streaming_idle_timeout_ms"`
 	MaxConcurrentRequests  int               `json:"max_concurrent_requests"`
@@ -214,6 +216,12 @@ func ApplyDefaults(cfg *Config) {
 	for ri := range cfg.Routes {
 		if cfg.Routes[ri].HeaderMode == "" {
 			cfg.Routes[ri].HeaderMode = "override"
+		}
+		if cfg.Routes[ri].DebugHeader == "" {
+			cfg.Routes[ri].DebugHeader = "X-SRP-Debug-IP"
+		}
+		if cfg.Routes[ri].DebugHeaderValue == "" {
+			cfg.Routes[ri].DebugHeaderValue = "1"
 		}
 		if cfg.Routes[ri].TimeoutMS == 0 {
 			cfg.Routes[ri].TimeoutMS = 120000
@@ -381,6 +389,12 @@ func Validate(cfg *Config) error {
 		}
 		if route.HeaderMode != "override" {
 			return fmt.Errorf("invalid config: %s.header_mode only supports override", p)
+		}
+		if route.DebugHeader != "" && !httpguts.ValidHeaderFieldName(route.DebugHeader) {
+			return fmt.Errorf("invalid config: %s.debug_header is invalid", p)
+		}
+		if route.DebugHeader != "" && route.DebugHeaderValue == "" {
+			return fmt.Errorf("invalid config: %s.debug_header_value cannot be empty when debug_header is set", p)
 		}
 		if route.TimeoutMS <= 0 || route.StreamingIdleTimeoutMS <= 0 || route.MaxConcurrentRequests < 0 {
 			return fmt.Errorf("invalid config: %s timeout and concurrency settings are invalid", p)

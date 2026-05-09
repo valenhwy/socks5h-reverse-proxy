@@ -93,6 +93,9 @@ func (f *fakeSocks) handle(client net.Conn) {
 	if host == "example.test" {
 		dialHost = "127.0.0.1"
 	}
+	if host == "ipinfo.test" {
+		dialHost = "127.0.0.1"
+	}
 	upstream, err := net.Dial("tcp", net.JoinHostPort(dialHost, strconv.Itoa(int(port))))
 	if err != nil {
 		_, _ = client.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
@@ -197,6 +200,69 @@ func TestReverseProxyForwardsThroughSocks5H(t *testing.T) {
 	}
 	if total := store.Totals(); total.RequestCount != 1 || total.SuccessCount != 1 {
 		t.Fatalf("stats not recorded: %+v", total)
+	}
+}
+
+func TestDebugHeaderReturnsPublicIPAndProxyInfo(t *testing.T) {
+	oldDebugURL := debugIPURL
+	t.Cleanup(func() { debugIPURL = oldDebugURL })
+	fs := newFakeSocks(t)
+	ipinfo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/ip" {
+			t.Fatalf("unexpected debug path: %s", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "" || r.Header.Get("X-Injected") != "" {
+			t.Fatalf("debug request leaked route headers: %v", r.Header)
+		}
+		_, _ = w.Write([]byte("203.0.113.10\n"))
+	}))
+	defer ipinfo.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(ipinfo.URL, "http://"))
+	debugIPURL = "http://ipinfo.test:" + port + "/ip"
+
+	h, _, store := testHandler(t, routeFor("http://example.test:80"), fs.addr())
+	req := httptest.NewRequest(http.MethodDelete, "http://proxy/not-allowed", strings.NewReader("ignored"))
+	req.Header.Set("X-SRP-Debug-IP", "1")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d body=%s", rr.Code, rr.Body.String())
+	}
+	var got struct {
+		PublicIP string `json:"public_ip"`
+		Proxy    struct {
+			Name    string `json:"name"`
+			Address string `json:"address"`
+		} `json:"proxy"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.PublicIP != "203.0.113.10" || got.Proxy.Name != "p" || got.Proxy.Address != fs.addr() {
+		t.Fatalf("unexpected debug payload: %+v", got)
+	}
+	select {
+	case target := <-fs.targets:
+		if target != "ipinfo.test:"+port {
+			t.Fatalf("expected debug request through SOCKS to ipinfo, got %s", target)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing socks target")
+	}
+	if total := store.Totals(); total.RequestCount != 1 || total.SuccessCount != 1 {
+		t.Fatalf("debug request not recorded as success: %+v", total)
+	}
+}
+
+func TestDebugHeaderRequiresConfiguredValue(t *testing.T) {
+	fs := newFakeSocks(t)
+	h, _, _ := testHandler(t, routeFor("http://example.test:80"), fs.addr())
+	req := httptest.NewRequest(http.MethodDelete, "http://proxy/not-allowed", nil)
+	req.Header.Set("X-SRP-Debug-IP", "wrong")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected normal route validation when debug value mismatches, got %d", rr.Code)
 	}
 }
 

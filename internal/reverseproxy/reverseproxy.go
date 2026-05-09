@@ -21,6 +21,8 @@ import (
 	"socks5h_reverse_proxy/internal/stats"
 )
 
+var debugIPURL = "https://ipinfo.io/ip"
+
 type Handler struct {
 	Route       config.RouteConfig
 	target      *url.URL
@@ -124,6 +126,24 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer h.release(h.routeSem)
+	if h.isDebugRequest(r) {
+		proxy, err := h.group.Select()
+		if err != nil {
+			status = http.StatusServiceUnavailable
+			errType = "no_proxy"
+			writeJSONError(w, status, "no available proxy in group "+h.group.Name)
+			return
+		}
+		selected = proxy
+		status, err = h.serveDebugIP(w, r, proxy)
+		if err != nil {
+			errType = errorType(err)
+			writeJSONError(w, status, http.StatusText(status))
+			return
+		}
+		success = true
+		return
+	}
 	if !h.methodAllowed(r.Method) {
 		status = http.StatusMethodNotAllowed
 		errType = "method_not_allowed"
@@ -218,6 +238,63 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	success = true
+}
+
+func (h *Handler) isDebugRequest(r *http.Request) bool {
+	if h.Route.DebugHeader == "" {
+		return false
+	}
+	return r.Header.Get(h.Route.DebugHeader) == h.Route.DebugHeaderValue
+}
+
+func (h *Handler) serveDebugIP(w http.ResponseWriter, r *http.Request, proxy *proxygroup.Proxy) (int, error) {
+	u, err := url.Parse(debugIPURL)
+	if err != nil {
+		return http.StatusBadGateway, err
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(h.Route.TimeoutMS)*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return http.StatusBadGateway, err
+	}
+	req.Host = u.Host
+	req.Header.Set("Host", u.Host)
+	sni := ""
+	if u.Scheme == "https" {
+		sni = u.Hostname()
+	}
+	transport, err := h.transports.transport(proxy, sni)
+	if err != nil {
+		return http.StatusBadGateway, err
+	}
+	client := &http.Client{Transport: transport}
+	resp, err := client.Do(req)
+	if err != nil {
+		return mapTransportError(err), err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp.StatusCode, fmt.Errorf("debug ip upstream status %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	if err != nil {
+		return http.StatusBadGateway, err
+	}
+	publicIP := strings.TrimSpace(string(body))
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	err = json.NewEncoder(w).Encode(map[string]any{
+		"public_ip": publicIP,
+		"proxy": map[string]string{
+			"name":    proxy.Config.Name,
+			"address": proxy.Config.Address,
+		},
+	})
+	if err != nil {
+		return http.StatusBadGateway, err
+	}
+	return http.StatusOK, nil
 }
 
 func (h *Handler) acquire(sem chan struct{}) bool {

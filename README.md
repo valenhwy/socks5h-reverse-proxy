@@ -73,6 +73,34 @@ curl -N http://localhost:9001/v1/chat/completions \
   -d '{"model":"gpt-4.1-mini","stream":true,"messages":[{"role":"user","content":"hello"}]}'
 ```
 
+## 调试出口 IP
+
+每个 route 默认支持调试 Header：
+
+```text
+X-SRP-Debug-IP: 1
+```
+
+当请求带上该 Header 时，服务不会访问 route 原始上游，而是通过当前 route 选中的 SOCKS5H 代理请求 `https://ipinfo.io/ip`，并返回出口公网 IP 和代理信息：
+
+```bash
+curl http://localhost:9001/anything -H 'X-SRP-Debug-IP: 1'
+```
+
+返回示例：
+
+```json
+{
+  "public_ip": "203.0.113.10",
+  "proxy": {
+    "name": "test-socks-openai",
+    "address": "192.168.11.199:1080"
+  }
+}
+```
+
+可在每条 route 中通过 `debug_header` 和 `debug_header_value` 修改触发 Header。
+
 ## Gemini 使用
 
 Gemini route 监听 `9002`，目标是 `https://generativelanguage.googleapis.com`，并注入 `x-goog-api-key`。将 SDK 的 base URL 或 endpoint 指向 `http://localhost:9002`。

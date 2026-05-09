@@ -13,5 +13,5 @@ COPY --from=build /out/socks5h-reverse-proxy /app/socks5h-reverse-proxy
 USER app
 ENV CONFIG_PATH=/app/config.json
 EXPOSE 8080 9001 9002
-HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD ["/app/socks5h-reverse-proxy", "-healthcheck", "http://127.0.0.1:8080/healthz"]
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD ["/app/socks5h-reverse-proxy", "-healthcheck", "http://127.0.0.1:18000/healthz"]
 ENTRYPOINT ["/app/socks5h-reverse-proxy"]

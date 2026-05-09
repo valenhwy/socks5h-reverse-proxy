@@ -1,5 +1,7 @@
 # SOCKS5H Reverse Proxy
 
+[English](README.en.md) | 简体中文
+
 这是一个只支持 SOCKS5H 出站的多端口 LLM API 反代网关。每个本地监听端口绑定到配置中的固定上游域名，并使用指定 SOCKS5H 代理组访问上游，客户端不能指定任意目标 URL。
 
 本项目主要通过 vibe coding 方式开发，并经过本地配置检查和 Go 测试验证。代码和配置仍建议在生产使用前按实际网络、认证和安全策略复核。

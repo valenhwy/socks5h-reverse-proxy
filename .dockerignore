@@ -1,0 +1,9 @@
+.git
+.env
+server
+socks5h-reverse-proxy
+*.test
+coverage.out
+Dockerfile
+docker-compose*.yml
+socks5h_reverse_proxy_implementation_plan.md

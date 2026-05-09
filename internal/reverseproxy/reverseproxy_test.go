@@ -1,0 +1,277 @@
+package reverseproxy
+
+import (
+	"bufio"
+	"encoding/binary"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"socks5h_reverse_proxy/internal/config"
+	"socks5h_reverse_proxy/internal/logging"
+	"socks5h_reverse_proxy/internal/proxygroup"
+	"socks5h_reverse_proxy/internal/stats"
+)
+
+type fakeSocks struct {
+	ln      net.Listener
+	targets chan string
+}
+
+func newFakeSocks(t *testing.T) *fakeSocks {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs := &fakeSocks{ln: ln, targets: make(chan string, 20)}
+	go fs.serve()
+	t.Cleanup(func() { _ = ln.Close() })
+	return fs
+}
+
+func (f *fakeSocks) addr() string {
+	return f.ln.Addr().String()
+}
+
+func (f *fakeSocks) serve() {
+	for {
+		conn, err := f.ln.Accept()
+		if err != nil {
+			return
+		}
+		go f.handle(conn)
+	}
+}
+
+func (f *fakeSocks) handle(client net.Conn) {
+	defer client.Close()
+	br := bufio.NewReader(client)
+	head := make([]byte, 2)
+	if _, err := io.ReadFull(br, head); err != nil {
+		return
+	}
+	methods := make([]byte, int(head[1]))
+	if _, err := io.ReadFull(br, methods); err != nil {
+		return
+	}
+	_, _ = client.Write([]byte{0x05, 0x00})
+	req := make([]byte, 4)
+	if _, err := io.ReadFull(br, req); err != nil {
+		return
+	}
+	var host string
+	switch req[3] {
+	case 0x01:
+		ip := make([]byte, 4)
+		_, _ = io.ReadFull(br, ip)
+		host = net.IP(ip).String()
+	case 0x03:
+		l, _ := br.ReadByte()
+		name := make([]byte, int(l))
+		_, _ = io.ReadFull(br, name)
+		host = string(name)
+	case 0x04:
+		ip := make([]byte, 16)
+		_, _ = io.ReadFull(br, ip)
+		host = net.IP(ip).String()
+	default:
+		return
+	}
+	portBytes := make([]byte, 2)
+	_, _ = io.ReadFull(br, portBytes)
+	port := binary.BigEndian.Uint16(portBytes)
+	f.targets <- host + ":" + strconv.Itoa(int(port))
+	dialHost := host
+	if host == "example.test" {
+		dialHost = "127.0.0.1"
+	}
+	upstream, err := net.Dial("tcp", net.JoinHostPort(dialHost, strconv.Itoa(int(port))))
+	if err != nil {
+		_, _ = client.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	defer upstream.Close()
+	_, _ = client.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+	go io.Copy(upstream, br)
+	_, _ = io.Copy(client, upstream)
+}
+
+func testHandler(t *testing.T, route config.RouteConfig, socksAddr string) (*Handler, *proxygroup.Manager, *stats.Store) {
+	t.Helper()
+	cfg := &config.Config{
+		Server:       config.ServerConfig{DefaultHealthCheck: "hc", HealthCheckIntervalSeconds: 300, MaxRequestBodyBytes: 1024, ReadHeaderTimeoutSeconds: 1, IdleTimeoutSeconds: 1, MaxHeaderBytes: 1 << 20},
+		Admin:        config.AdminConfig{Enabled: false, LoginMaxFailures: 5, LoginLockoutSeconds: 300},
+		Stats:        config.StatsConfig{RetentionHours: 48, BucketMinutes: 60},
+		HealthChecks: []config.HealthCheckConfig{{Name: "hc", URL: "http://example.test/health", Method: "GET", ExpectedStatus: []int{200}, TimeoutMS: 1000, FailThreshold: 2, SuccessThreshold: 2}},
+		ProxyGroups:  []config.ProxyGroupConfig{{Name: "g", Strategy: config.StrategyWeightedRandom, Proxies: []config.ProxyConfig{{Name: "p", Address: socksAddr, Weight: 1}}}},
+		Routes:       []config.RouteConfig{route},
+	}
+	config.ApplyDefaults(cfg)
+	m, err := proxygroup.NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range m.AllProxies() {
+		p.SetAvailable(true)
+	}
+	store := stats.New(48)
+	h, err := NewHandler(cfg.Routes[0], m.Group("g"), store, logging.New(nil, []string{"key"}), cfg.Server.MaxRequestBodyBytes, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h, m, store
+}
+
+func routeFor(upstreamURL string) config.RouteConfig {
+	return config.RouteConfig{
+		Name:                   "r",
+		Listen:                 "127.0.0.1:0",
+		Target:                 upstreamURL + "/base",
+		ProxyGroup:             "g",
+		HostHeader:             "upstream.local",
+		SNI:                    "upstream.local",
+		AllowedMethods:         []string{"GET", "POST"},
+		AllowedPathPrefixes:    []string{"/v1/"},
+		Headers:                map[string]string{"X-Injected": "yes"},
+		HeaderMode:             "override",
+		TimeoutMS:              2000,
+		StreamingIdleTimeoutMS: 2000,
+		MaxConcurrentRequests:  0,
+		Streaming:              true,
+	}
+}
+
+func TestUpstreamURLAndHopHeaders(t *testing.T) {
+	got := UpstreamURLForTest(config.RouteConfig{Target: "https://api.example.com/base"}, "/v1/test?debug=1")
+	if got != "https://api.example.com/base/v1/test?debug=1" {
+		t.Fatalf("unexpected upstream url: %s", got)
+	}
+	h := http.Header{"Connection": {"X-Remove, keep-alive"}, "X-Remove": {"1"}, "Keep-Alive": {"1"}, "X-Keep": {"1"}}
+	RemoveHopByHopForTest(h)
+	if h.Get("X-Remove") != "" || h.Get("Keep-Alive") != "" || h.Get("X-Keep") != "1" {
+		t.Fatalf("hop header removal failed: %#v", h)
+	}
+}
+
+func TestReverseProxyForwardsThroughSocks5H(t *testing.T) {
+	fs := newFakeSocks(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path != "/base/v1/test" || r.URL.RawQuery != "a=1" {
+			t.Fatalf("bad upstream url: %s?%s", r.URL.Path, r.URL.RawQuery)
+		}
+		if r.Host != "upstream.local" || r.Header.Get("X-Injected") != "yes" || r.Header.Get("X-Client") != "ok" {
+			t.Fatalf("headers not forwarded/overridden: host=%s headers=%v", r.Host, r.Header)
+		}
+		if string(body) != "hello" {
+			t.Fatalf("bad body: %q", body)
+		}
+		w.Header().Set("X-Upstream", "seen")
+		_, _ = w.Write([]byte("done"))
+	}))
+	defer upstream.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+	h, _, store := testHandler(t, routeFor("http://example.test:"+port), fs.addr())
+	req := httptest.NewRequest(http.MethodPost, "http://proxy/v1/test?a=1", strings.NewReader("hello"))
+	req.Header.Set("X-Client", "ok")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || rr.Body.String() != "done" || rr.Header().Get("X-Upstream") != "seen" {
+		t.Fatalf("bad response: code=%d body=%q headers=%v", rr.Code, rr.Body.String(), rr.Header())
+	}
+	select {
+	case target := <-fs.targets:
+		if target != "example.test:"+port {
+			t.Fatalf("expected SOCKS target hostname, got %s", target)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing socks target")
+	}
+	if total := store.Totals(); total.RequestCount != 1 || total.SuccessCount != 1 {
+		t.Fatalf("stats not recorded: %+v", total)
+	}
+}
+
+func TestReverseProxyStreamsResponse(t *testing.T) {
+	fs := newFakeSocks(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		_, _ = w.Write([]byte("data: one\n\n"))
+		flusher.Flush()
+		time.Sleep(100 * time.Millisecond)
+		_, _ = w.Write([]byte("data: two\n\n"))
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+	h, _, _ := testHandler(t, routeFor("http://example.test:"+port), fs.addr())
+	server := httptest.NewServer(h)
+	defer server.Close()
+	resp, err := http.Get(server.URL + "/v1/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	reader := bufio.NewReader(resp.Body)
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	if line != "data: one\n" {
+		t.Fatalf("unexpected first streamed line: %q", line)
+	}
+	rest, _ := io.ReadAll(reader)
+	if !strings.Contains(string(rest), "data: two") {
+		t.Fatalf("missing second chunk: %q", rest)
+	}
+}
+
+func TestReverseProxyRejectsUnavailableMethodPathAndLargeBody(t *testing.T) {
+	fs := newFakeSocks(t)
+	h, m, _ := testHandler(t, routeFor("http://example.test:80"), fs.addr())
+	m.AllProxies()[0].SetAvailable(false)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://proxy/v1/test", nil))
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d", rr.Code)
+	}
+	m.AllProxies()[0].SetAvailable(true)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodDelete, "http://proxy/v1/test", nil))
+	if rr.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405, got %d", rr.Code)
+	}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://proxy/bad", nil))
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rr.Code)
+	}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "http://proxy/v1/test", strings.NewReader(strings.Repeat("x", 2048))))
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413, got %d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestReverseProxyPassesUpstream429Headers(t *testing.T) {
+	fs := newFakeSocks(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "30")
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+	}))
+	defer upstream.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+	h, _, _ := testHandler(t, routeFor("http://example.test:"+port), fs.addr())
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://proxy/v1/test", nil))
+	if rr.Code != http.StatusTooManyRequests || rr.Header().Get("Retry-After") != "30" {
+		t.Fatalf("429 not passed through: code=%d headers=%v", rr.Code, rr.Header())
+	}
+}

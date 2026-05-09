@@ -120,6 +120,17 @@ go.sum
 - 支持 streaming idle timeout。
 - 不解析、不修改 SSE 内容。
 
+### 7.1 WebSocket / Realtime API
+
+已实现：
+
+- 支持 WebSocket HTTP Upgrade。
+- 支持 OpenAI Realtime API 风格的 `/v1/` WebSocket 请求。
+- Upgrade 请求仍走固定 target，不允许客户端指定任意上游。
+- Upgrade 请求仍使用 route 的 SOCKS5H 代理组、Host Header、SNI 和注入 Header。
+- `101 Switching Protocols` 后进行双向隧道转发。
+- WebSocket 连接结束后记录 route/proxy 统计。
+
 ### 8. 统计
 
 已实现内存统计：
@@ -339,7 +350,6 @@ curl -I --socks5-hostname 192.168.11.199:1080 https://www.google.com/generate_20
 - 非 SOCKS5H 代理类型。
 - 解析 prompt / completion 做 token 或成本统计。
 - 默认 CORS。
-- WebSocket / Realtime API 代理。
 
 ## 第二轮推进结果
 

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -264,6 +265,98 @@ func TestDebugHeaderRequiresConfiguredValue(t *testing.T) {
 	if rr.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected normal route validation when debug value mismatches, got %d", rr.Code)
 	}
+}
+
+func TestWebSocketUpgradeProxiesBidirectionalTraffic(t *testing.T) {
+	fs := newFakeSocks(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/base/v1/realtime" || r.URL.RawQuery != "model=test" {
+			t.Fatalf("bad websocket upstream url: %s?%s", r.URL.Path, r.URL.RawQuery)
+		}
+		if r.Host != "upstream.local" || r.Header.Get("X-Injected") != "yes" {
+			t.Fatalf("websocket headers not forwarded/overridden: host=%s headers=%v", r.Host, r.Header)
+		}
+		if !isWebSocketUpgrade(r) {
+			t.Fatalf("missing websocket upgrade headers: %v", r.Header)
+		}
+		hijacker := w.(http.Hijacker)
+		conn, rw, err := hijacker.Hijack()
+		if err != nil {
+			t.Errorf("hijack failed: %v", err)
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
+		_, _ = rw.WriteString("Connection: Upgrade\r\n")
+		_, _ = rw.WriteString("Upgrade: websocket\r\n")
+		_, _ = rw.WriteString("X-Request-Id: ws-upstream-1\r\n")
+		_, _ = rw.WriteString("\r\n")
+		if err := rw.Flush(); err != nil {
+			t.Errorf("flush failed: %v", err)
+			return
+		}
+		line, err := rw.ReadString('\n')
+		if err != nil {
+			t.Errorf("upstream read failed: %v", err)
+			return
+		}
+		_, _ = rw.WriteString("echo:" + line)
+		_ = rw.Flush()
+	}))
+	defer upstream.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+	h, _, store := testHandler(t, routeFor("http://example.test:"+port), fs.addr())
+	server := httptest.NewServer(h)
+	defer server.Close()
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = fmt.Fprintf(conn, "GET /v1/realtime?model=test HTTP/1.1\r\n")
+	_, _ = fmt.Fprintf(conn, "Host: proxy.local\r\n")
+	_, _ = fmt.Fprintf(conn, "Connection: Upgrade\r\n")
+	_, _ = fmt.Fprintf(conn, "Upgrade: websocket\r\n")
+	_, _ = fmt.Fprintf(conn, "Sec-WebSocket-Key: test-key\r\n")
+	_, _ = fmt.Fprintf(conn, "Sec-WebSocket-Version: 13\r\n")
+	_, _ = fmt.Fprintf(conn, "\r\n")
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("expected 101, got %d", resp.StatusCode)
+	}
+	if resp.Header.Get("X-Request-Id") != "ws-upstream-1" {
+		t.Fatalf("missing upstream header on websocket response: %v", resp.Header)
+	}
+	_, _ = fmt.Fprintf(conn, "ping\n")
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	if line != "echo:ping\n" {
+		t.Fatalf("unexpected websocket tunnel echo: %q", line)
+	}
+	_ = conn.Close()
+	select {
+	case target := <-fs.targets:
+		if target != "example.test:"+port {
+			t.Fatalf("expected websocket SOCKS target hostname, got %s", target)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing socks target")
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if total := store.Totals(); total.RequestCount == 1 && total.SuccessCount == 1 && total.Status1xxCount == 1 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("websocket stats not recorded: %+v", store.Totals())
 }
 
 func TestReverseProxyReusesTransportConnections(t *testing.T) {

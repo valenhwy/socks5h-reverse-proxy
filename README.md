@@ -11,6 +11,7 @@
 - 代理组支持 `weighted_random` 和 `weighted_latency`。
 - 启动和定时健康检查，连续失败/成功阈值控制可用状态。
 - 支持 SSE/chunked 流式响应，默认不读取完整响应体。
+- 支持 WebSocket / OpenAI Realtime API 风格的 HTTP Upgrade 隧道。
 - 基础资源保护：全局并发、route 并发、请求体大小、Header 大小。
 - `/healthz`、`/readyz`、`/metrics` 运维端点。
 - 管理面板账号密码登录，展示 route、代理组和最近 48 小时统计。
@@ -72,6 +73,8 @@ curl -N http://localhost:9001/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"gpt-4.1-mini","stream":true,"messages":[{"role":"user","content":"hello"}]}'
 ```
+
+Realtime / WebSocket 请求可继续指向同一个 OpenAI route，例如路径位于 `/v1/` 下时会被转发到固定上游，并通过所选 SOCKS5H 代理建立 `101 Switching Protocols` 后的双向隧道。服务仍会注入 route 配置的 Header，并继续应用 method/path 限制。
 
 ## 调试出口 IP
 

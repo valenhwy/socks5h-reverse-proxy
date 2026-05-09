@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -156,6 +157,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, status, "not found")
 		return
 	}
+	if isWebSocketUpgrade(r) {
+		proxy, err := h.group.Select()
+		if err != nil {
+			status = http.StatusServiceUnavailable
+			errType = "no_proxy"
+			writeJSONError(w, status, "no available proxy in group "+h.group.Name)
+			return
+		}
+		selected = proxy
+		status, upstreamRequestID, err = h.serveWebSocket(w, r, proxy)
+		if err != nil {
+			errType = errorType(err)
+			if status != http.StatusSwitchingProtocols {
+				writeJSONError(w, status, http.StatusText(status))
+			}
+			return
+		}
+		success = true
+		return
+	}
 	if r.ContentLength > h.maxBody {
 		status = http.StatusRequestEntityTooLarge
 		errType = "request_body_too_large"
@@ -297,6 +318,71 @@ func (h *Handler) serveDebugIP(w http.ResponseWriter, r *http.Request, proxy *pr
 	return http.StatusOK, nil
 }
 
+func (h *Handler) serveWebSocket(w http.ResponseWriter, r *http.Request, proxy *proxygroup.Proxy) (int, string, error) {
+	upstreamURL := h.upstreamURL(r.URL)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, r.Method, upstreamURL.String(), nil)
+	if err != nil {
+		return http.StatusBadGateway, "", err
+	}
+	copyHeader(req.Header, r.Header)
+	removeHopByHopExceptUpgrade(req.Header)
+	for k, v := range h.Route.Headers {
+		req.Header.Set(k, v)
+	}
+	removeHopByHopExceptUpgrade(req.Header)
+	host := h.hostHeader()
+	req.Host = host
+	req.Header.Set("Host", host)
+	req.ContentLength = 0
+
+	transport, err := h.transports.transport(proxy, h.sni())
+	if err != nil {
+		return http.StatusBadGateway, "", err
+	}
+	client := &http.Client{Transport: transport}
+	resp, err := client.Do(req)
+	if err != nil {
+		return mapTransportError(err), "", err
+	}
+	defer resp.Body.Close()
+	upstreamRequestID := firstHeader(resp.Header, "X-Request-Id", "X-Request-ID", "X-Goog-Request-Id", "X-Google-Request-Id")
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		removeHopByHop(resp.Header)
+		copyHeader(w.Header(), resp.Header)
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, io.LimitReader(resp.Body, 4096))
+		return resp.StatusCode, upstreamRequestID, fmt.Errorf("websocket upstream status %d", resp.StatusCode)
+	}
+	upstreamConn, ok := resp.Body.(io.ReadWriteCloser)
+	if !ok {
+		return http.StatusBadGateway, upstreamRequestID, errors.New("websocket upstream connection is not writable")
+	}
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		return http.StatusInternalServerError, upstreamRequestID, errors.New("response writer does not support hijacking")
+	}
+	clientConn, clientRW, err := hijacker.Hijack()
+	if err != nil {
+		return http.StatusInternalServerError, upstreamRequestID, err
+	}
+	defer clientConn.Close()
+	defer upstreamConn.Close()
+
+	removeHopByHopExceptUpgrade(resp.Header)
+	if err := writeUpgradeResponse(clientRW.Writer, r, resp); err != nil {
+		return http.StatusSwitchingProtocols, upstreamRequestID, err
+	}
+	if buffered := clientRW.Reader.Buffered(); buffered > 0 {
+		if _, err := io.CopyN(upstreamConn, clientRW, int64(buffered)); err != nil {
+			return http.StatusSwitchingProtocols, upstreamRequestID, err
+		}
+	}
+	tunnelWebSocket(clientConn, upstreamConn)
+	return http.StatusSwitchingProtocols, upstreamRequestID, nil
+}
+
 func (h *Handler) acquire(sem chan struct{}) bool {
 	if sem == nil {
 		return true
@@ -432,6 +518,44 @@ func copyResponse(w http.ResponseWriter, body io.ReadCloser, idle time.Duration,
 	}
 }
 
+func isWebSocketUpgrade(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket") && headerContainsToken(r.Header.Get("Connection"), "upgrade")
+}
+
+func writeUpgradeResponse(w *bufio.Writer, r *http.Request, resp *http.Response) error {
+	reason := http.StatusText(resp.StatusCode)
+	if reason == "" {
+		reason = "Switching Protocols"
+	}
+	if _, err := fmt.Fprintf(w, "HTTP/%d.%d %03d %s\r\n", r.ProtoMajor, r.ProtoMinor, resp.StatusCode, reason); err != nil {
+		return err
+	}
+	if err := resp.Header.Write(w); err != nil {
+		return err
+	}
+	if _, err := w.WriteString("\r\n"); err != nil {
+		return err
+	}
+	return w.Flush()
+}
+
+func tunnelWebSocket(clientConn net.Conn, upstreamConn io.ReadWriteCloser) {
+	var once sync.Once
+	closeBoth := func() {
+		_ = clientConn.Close()
+		_ = upstreamConn.Close()
+	}
+	done := make(chan struct{}, 2)
+	copyAndClose := func(dst io.Writer, src io.Reader) {
+		_, _ = io.Copy(dst, src)
+		once.Do(closeBoth)
+		done <- struct{}{}
+	}
+	go copyAndClose(upstreamConn, clientConn)
+	go copyAndClose(clientConn, upstreamConn)
+	<-done
+}
+
 func readLimitedBody(body io.ReadCloser, maxBytes int64) ([]byte, error) {
 	if body == nil || body == http.NoBody {
 		return nil, nil
@@ -476,6 +600,36 @@ func removeHopByHop(h http.Header) {
 	for _, name := range hopHeaders {
 		h.Del(name)
 	}
+}
+
+func removeHopByHopExceptUpgrade(h http.Header) {
+	connection := h.Values("Connection")
+	h.Del("Connection")
+	for _, value := range connection {
+		for _, token := range strings.Split(value, ",") {
+			name := strings.TrimSpace(token)
+			if name == "" || strings.EqualFold(name, "upgrade") {
+				continue
+			}
+			h.Del(name)
+		}
+	}
+	h.Set("Connection", "Upgrade")
+	for _, name := range hopHeaders {
+		if strings.EqualFold(name, "Connection") || strings.EqualFold(name, "Upgrade") {
+			continue
+		}
+		h.Del(name)
+	}
+}
+
+func headerContainsToken(value, token string) bool {
+	for _, part := range strings.Split(value, ",") {
+		if strings.EqualFold(strings.TrimSpace(part), token) {
+			return true
+		}
+	}
+	return false
 }
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {

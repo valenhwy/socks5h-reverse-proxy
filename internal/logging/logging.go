@@ -2,6 +2,7 @@ package logging
 
 import (
 	"encoding/json"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -19,6 +20,10 @@ type Logger struct {
 }
 
 func New(redactHeaders, redactQuery []string) *Logger {
+	return NewWithWriter(redactHeaders, redactQuery, os.Stdout)
+}
+
+func NewWithWriter(redactHeaders, redactQuery []string, w io.Writer) *Logger {
 	h := map[string]struct{}{}
 	for _, name := range redactHeaders {
 		h[strings.ToLower(name)] = struct{}{}
@@ -27,7 +32,7 @@ func New(redactHeaders, redactQuery []string) *Logger {
 	for _, name := range redactQuery {
 		q[strings.ToLower(name)] = struct{}{}
 	}
-	return &Logger{headers: h, query: q, logger: log.New(os.Stdout, "", 0)}
+	return &Logger{headers: h, query: q, logger: log.New(w, "", 0)}
 }
 
 func (l *Logger) Info(fields map[string]any) {

@@ -1,0 +1,29 @@
+services:
+  socks5h-reverse-proxy:
+    image: socks5h-reverse-proxy:latest
+    container_name: socks5h-reverse-proxy
+    environment:
+      CONFIG_PATH: /app/config.json
+      ADMIN_USERNAME: ${ADMIN_USERNAME}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+    volumes:
+      - ./config.example.json:/app/config.json:ro
+    ports:
+      - "127.0.0.1:9001:9001"
+      - "127.0.0.1:9002:9002"
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "/app/socks5h-reverse-proxy", "-healthcheck", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped

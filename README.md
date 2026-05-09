@@ -47,6 +47,15 @@ Docker：
 docker compose -f docker-compose.example.yml up --build
 ```
 
+生产部署可参考更保守的 compose 示例：
+
+```bash
+docker build -t socks5h-reverse-proxy:latest .
+docker compose -f docker-compose.prod.example.yml up -d
+```
+
+生产示例默认将端口绑定到 `127.0.0.1`，并启用 `read_only`、`cap_drop: ALL`、`no-new-privileges`、进程数和内存限制。需要公网访问时，建议放在外层 HTTPS 反向代理之后。
+
 ## OpenAI 使用
 
 配置中的 OpenAI route 监听 `9001`，目标是 `https://api.openai.com`，并注入 `Authorization`。

@@ -2,6 +2,7 @@ package reverseproxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,7 +18,6 @@ import (
 	"socks5h_reverse_proxy/internal/config"
 	"socks5h_reverse_proxy/internal/logging"
 	"socks5h_reverse_proxy/internal/proxygroup"
-	"socks5h_reverse_proxy/internal/socks"
 	"socks5h_reverse_proxy/internal/stats"
 )
 
@@ -31,6 +31,7 @@ type Handler struct {
 	globalSem   chan struct{}
 	routeSem    chan struct{}
 	startedFlag *atomic.Bool
+	transports  *transportPool
 }
 
 func NewHandler(route config.RouteConfig, group *proxygroup.Group, store *stats.Store, logger *logging.Logger, maxBody int64, globalSem chan struct{}, started *atomic.Bool) (*Handler, error) {
@@ -42,7 +43,24 @@ func NewHandler(route config.RouteConfig, group *proxygroup.Group, store *stats.
 	if route.MaxConcurrentRequests > 0 {
 		routeSem = make(chan struct{}, route.MaxConcurrentRequests)
 	}
-	return &Handler{Route: route, target: u, group: group, stats: store, logger: logger, maxBody: maxBody, globalSem: globalSem, routeSem: routeSem, startedFlag: started}, nil
+	return &Handler{
+		Route:       route,
+		target:      u,
+		group:       group,
+		stats:       store,
+		logger:      logger,
+		maxBody:     maxBody,
+		globalSem:   globalSem,
+		routeSem:    routeSem,
+		startedFlag: started,
+		transports:  newTransportPool(time.Duration(route.TimeoutMS) * time.Millisecond),
+	}, nil
+}
+
+func (h *Handler) CloseIdleConnections() {
+	if h.transports != nil {
+		h.transports.closeIdleConnections()
+	}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -51,6 +69,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	status := 0
 	var selected *proxygroup.Proxy
 	var errType string
+	var upstreamRequestID string
 	streaming := false
 	success := false
 	defer func() {
@@ -63,6 +82,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				ProxyError: errType == "proxy_error" || errType == "no_proxy",
 				Timeout:    errType == "timeout",
 				Streaming:  streaming,
+				ErrorType:  errType,
 			})
 		}
 		if selected != nil {
@@ -79,6 +99,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if selected != nil {
 			fields["selected_proxy"] = selected.Config.Name
+		}
+		if upstreamRequestID != "" {
+			fields["upstream_request_id"] = upstreamRequestID
 		}
 		if errType != "" {
 			fields["error_type"] = errType
@@ -119,7 +142,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, status, "request body too large")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, h.maxBody)
+	bodyBytes, err := readLimitedBody(r.Body, h.maxBody)
+	if err != nil {
+		status = http.StatusRequestEntityTooLarge
+		errType = "request_body_too_large"
+		writeJSONError(w, status, "request body too large")
+		return
+	}
 	proxy, err := h.group.Select()
 	if err != nil {
 		status = http.StatusServiceUnavailable
@@ -129,13 +158,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	selected = proxy
 	upstreamURL := h.upstreamURL(r.URL)
-	ctx := r.Context()
+	ctx, cancelUpstream := context.WithCancel(r.Context())
+	defer cancelUpstream()
 	if !h.Route.Streaming {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(h.Route.TimeoutMS)*time.Millisecond)
-		defer cancel()
+		var cancelDeadline context.CancelFunc
+		ctx, cancelDeadline = context.WithTimeout(ctx, time.Duration(h.Route.TimeoutMS)*time.Millisecond)
+		defer cancelDeadline()
 	}
-	req, err := http.NewRequestWithContext(ctx, r.Method, upstreamURL.String(), r.Body)
+	reqBody := io.Reader(nil)
+	if len(bodyBytes) > 0 {
+		reqBody = bytes.NewReader(bodyBytes)
+	}
+	req, err := http.NewRequestWithContext(ctx, r.Method, upstreamURL.String(), reqBody)
 	if err != nil {
 		status = http.StatusBadGateway
 		errType = "request_build_error"
@@ -151,22 +185,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	host := h.hostHeader()
 	req.Host = host
 	req.Header.Set("Host", host)
-	req.ContentLength = r.ContentLength
+	req.ContentLength = int64(len(bodyBytes))
 	sni := h.sni()
-	responseHeaderTimeout := time.Duration(h.Route.TimeoutMS) * time.Millisecond
-	transport, err := socks.NewTransport(socks.Config{
-		Address:  proxy.Config.Address,
-		Username: proxy.Config.Username,
-		Password: proxy.Config.Password,
-		SNI:      sni,
-	}, responseHeaderTimeout)
+	transport, err := h.transports.transport(proxy, sni)
 	if err != nil {
 		status = http.StatusBadGateway
 		errType = "proxy_error"
 		writeJSONError(w, status, "bad gateway")
 		return
 	}
-	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -177,12 +204,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 	status = resp.StatusCode
+	upstreamRequestID = firstHeader(resp.Header, "X-Request-Id", "X-Request-ID", "X-Goog-Request-Id", "X-Google-Request-Id")
 	streaming = h.isStreaming(resp)
 	removeHopByHop(resp.Header)
 	copyHeader(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	err = copyResponse(w, resp.Body, time.Duration(h.Route.StreamingIdleTimeoutMS)*time.Millisecond, streaming)
 	if err != nil {
+		_ = resp.Body.Close()
+		cancelUpstream()
+		h.transports.closeIdleConnections()
 		errType = errorType(err)
 		return
 	}
@@ -274,7 +305,7 @@ func (h *Handler) isStreaming(resp *http.Response) bool {
 	return strings.Contains(ct, "text/event-stream") || resp.ContentLength < 0
 }
 
-func copyResponse(w http.ResponseWriter, body io.Reader, idle time.Duration, streaming bool) error {
+func copyResponse(w http.ResponseWriter, body io.ReadCloser, idle time.Duration, streaming bool) error {
 	flusher, _ := w.(http.Flusher)
 	buf := make([]byte, 32*1024)
 	if !streaming {
@@ -287,6 +318,8 @@ func copyResponse(w http.ResponseWriter, body io.Reader, idle time.Duration, str
 	}
 	ch := make(chan chunk, 1)
 	reader := bufio.NewReader(body)
+	timer := time.NewTimer(idle)
+	defer timer.Stop()
 	for {
 		go func() {
 			n, err := reader.Read(buf)
@@ -294,6 +327,13 @@ func copyResponse(w http.ResponseWriter, body io.Reader, idle time.Duration, str
 		}()
 		select {
 		case c := <-ch:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(idle)
 			if c.n > 0 {
 				if _, err := w.Write(buf[:c.n]); err != nil {
 					return err
@@ -308,10 +348,36 @@ func copyResponse(w http.ResponseWriter, body io.Reader, idle time.Duration, str
 				}
 				return c.err
 			}
-		case <-time.After(idle):
+		case <-timer.C:
+			_ = body.Close()
 			return context.DeadlineExceeded
 		}
 	}
+}
+
+func readLimitedBody(body io.ReadCloser, maxBytes int64) ([]byte, error) {
+	if body == nil || body == http.NoBody {
+		return nil, nil
+	}
+	defer body.Close()
+	limited := io.LimitReader(body, maxBytes+1)
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("request body too large")
+	}
+	return data, nil
+}
+
+func firstHeader(h http.Header, names ...string) string {
+	for _, name := range names {
+		if value := h.Get(name); value != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func copyHeader(dst, src http.Header) {

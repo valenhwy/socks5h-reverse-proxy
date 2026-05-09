@@ -2,7 +2,9 @@ package reverseproxy
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -198,6 +200,27 @@ func TestReverseProxyForwardsThroughSocks5H(t *testing.T) {
 	}
 }
 
+func TestReverseProxyReusesTransportConnections(t *testing.T) {
+	fs := newFakeSocks(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+	h, _, _ := testHandler(t, routeFor("http://example.test:"+port), fs.addr())
+	for i := 0; i < 2; i++ {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://proxy/v1/test", nil))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("request %d failed: %d", i, rr.Code)
+		}
+	}
+	if got := drainTargets(fs.targets); got != 1 {
+		t.Fatalf("expected one SOCKS CONNECT after connection reuse, got %d", got)
+	}
+	h.CloseIdleConnections()
+}
+
 func TestReverseProxyStreamsResponse(t *testing.T) {
 	fs := newFakeSocks(t)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -233,6 +256,109 @@ func TestReverseProxyStreamsResponse(t *testing.T) {
 	}
 }
 
+func TestStreamingSurvivesTotalTimeoutWhenDataKeepsFlowing(t *testing.T) {
+	fs := newFakeSocks(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		for _, chunk := range []string{"data: one\n\n", "data: two\n\n", "data: three\n\n"} {
+			_, _ = w.Write([]byte(chunk))
+			flusher.Flush()
+			time.Sleep(80 * time.Millisecond)
+		}
+	}))
+	defer upstream.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+	route := routeFor("http://example.test:" + port)
+	route.TimeoutMS = 50
+	route.StreamingIdleTimeoutMS = 500
+	h, _, _ := testHandler(t, route, fs.addr())
+	server := httptest.NewServer(h)
+	defer server.Close()
+	resp, err := http.Get(server.URL + "/v1/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "data: three") {
+		t.Fatalf("stream was cut off by total timeout: %q", body)
+	}
+}
+
+func TestStreamingIdleTimeoutStopsStalledUpstream(t *testing.T) {
+	fs := newFakeSocks(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		_, _ = w.Write([]byte("data: first\n\n"))
+		flusher.Flush()
+		time.Sleep(time.Second)
+	}))
+	defer upstream.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+	route := routeFor("http://example.test:" + port)
+	route.StreamingIdleTimeoutMS = 100
+	h, _, store := testHandler(t, route, fs.addr())
+	start := time.Now()
+	server := httptest.NewServer(h)
+	defer server.Close()
+	resp, err := http.Get(server.URL + "/v1/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+	if elapsed := time.Since(start); elapsed > 800*time.Millisecond {
+		t.Fatalf("idle timeout took too long: %s", elapsed)
+	}
+	if total := store.Totals(); total.TimeoutCount != 1 {
+		t.Fatalf("timeout not recorded: %+v", total)
+	}
+}
+
+func TestClientDisconnectCancelsStreamingUpstream(t *testing.T) {
+	fs := newFakeSocks(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		for i := 0; i < 100; i++ {
+			if _, err := w.Write([]byte("data: first\n\n")); err != nil {
+				return
+			}
+			flusher.Flush()
+			time.Sleep(10 * time.Millisecond)
+		}
+	}))
+	defer upstream.CloseClientConnections()
+	defer upstream.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+	h, _, store := testHandler(t, routeFor("http://example.test:"+port), fs.addr())
+	server := httptest.NewServer(h)
+	defer server.CloseClientConnections()
+	defer server.Close()
+	resp, err := http.Get(server.URL + "/v1/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(resp.Body)
+	if _, err := reader.ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if total := store.Totals(); total.FailureCount == 1 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("client disconnect was not recorded as failed transfer: %+v", store.Totals())
+}
+
 func TestReverseProxyRejectsUnavailableMethodPathAndLargeBody(t *testing.T) {
 	fs := newFakeSocks(t)
 	h, m, _ := testHandler(t, routeFor("http://example.test:80"), fs.addr())
@@ -260,6 +386,34 @@ func TestReverseProxyRejectsUnavailableMethodPathAndLargeBody(t *testing.T) {
 	}
 }
 
+func TestChunkedBodyTooLargeDoesNotReachUpstream(t *testing.T) {
+	fs := newFakeSocks(t)
+	reached := make(chan struct{}, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached <- struct{}{}
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = w.Write([]byte("unexpected"))
+	}))
+	defer upstream.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+	h, _, _ := testHandler(t, routeFor("http://example.test:"+port), fs.addr())
+	req := httptest.NewRequest(http.MethodPost, "http://proxy/v1/test", unknownLengthReader{Reader: bytes.NewBufferString(strings.Repeat("x", 2048))})
+	req.ContentLength = -1
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413, got %d body=%s", rr.Code, rr.Body.String())
+	}
+	select {
+	case <-reached:
+		t.Fatal("upstream received oversized chunked body")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if got := drainTargets(fs.targets); got != 0 {
+		t.Fatalf("expected no SOCKS connection for oversized body, got %d", got)
+	}
+}
+
 func TestReverseProxyPassesUpstream429Headers(t *testing.T) {
 	fs := newFakeSocks(t)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -273,5 +427,62 @@ func TestReverseProxyPassesUpstream429Headers(t *testing.T) {
 	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://proxy/v1/test", nil))
 	if rr.Code != http.StatusTooManyRequests || rr.Header().Get("Retry-After") != "30" {
 		t.Fatalf("429 not passed through: code=%d headers=%v", rr.Code, rr.Header())
+	}
+}
+
+func TestUpstreamRequestIDRecordedInLog(t *testing.T) {
+	fs := newFakeSocks(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Request-Id", "req-upstream-1")
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+	var logs bytes.Buffer
+	cfg := &config.Config{
+		Server:       config.ServerConfig{DefaultHealthCheck: "hc", HealthCheckIntervalSeconds: 300, MaxRequestBodyBytes: 1024, ReadHeaderTimeoutSeconds: 1, IdleTimeoutSeconds: 1, MaxHeaderBytes: 1 << 20},
+		Admin:        config.AdminConfig{Enabled: false, LoginMaxFailures: 5, LoginLockoutSeconds: 300},
+		Stats:        config.StatsConfig{RetentionHours: 48, BucketMinutes: 60},
+		HealthChecks: []config.HealthCheckConfig{{Name: "hc", URL: "http://example.test/health", Method: "GET", ExpectedStatus: []int{200}, TimeoutMS: 1000, FailThreshold: 2, SuccessThreshold: 2}},
+		ProxyGroups:  []config.ProxyGroupConfig{{Name: "g", Strategy: config.StrategyWeightedRandom, Proxies: []config.ProxyConfig{{Name: "p", Address: fs.addr(), Weight: 1}}}},
+		Routes:       []config.RouteConfig{routeFor("http://example.test:" + port)},
+	}
+	config.ApplyDefaults(cfg)
+	m, err := proxygroup.NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.AllProxies()[0].SetAvailable(true)
+	h, err := NewHandler(cfg.Routes[0], m.Group("g"), stats.New(48), logging.NewWithWriter(nil, []string{"key"}, &logs), cfg.Server.MaxRequestBodyBytes, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://proxy/v1/test", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	var entry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &entry); err != nil {
+		t.Fatalf("bad json log %q: %v", logs.String(), err)
+	}
+	if entry["upstream_request_id"] != "req-upstream-1" {
+		t.Fatalf("missing upstream request id in log: %#v", entry)
+	}
+}
+
+type unknownLengthReader struct {
+	io.Reader
+}
+
+func drainTargets(ch <-chan string) int {
+	count := 0
+	for {
+		select {
+		case <-ch:
+			count++
+		default:
+			return count
+		}
 	}
 }

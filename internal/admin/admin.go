@@ -90,6 +90,16 @@ func (s *Server) readyz(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) metrics(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	fmt.Fprintln(w, "# HELP socks5h_route_requests_total Total requests by route.")
+	fmt.Fprintln(w, "# TYPE socks5h_route_requests_total counter")
+	fmt.Fprintln(w, "# HELP socks5h_route_success_total Completed requests by route.")
+	fmt.Fprintln(w, "# TYPE socks5h_route_success_total counter")
+	fmt.Fprintln(w, "# HELP socks5h_route_failure_total Failed requests by route.")
+	fmt.Fprintln(w, "# TYPE socks5h_route_failure_total counter")
+	fmt.Fprintln(w, "# HELP socks5h_route_status_class_total Requests by route and HTTP status class.")
+	fmt.Fprintln(w, "# TYPE socks5h_route_status_class_total counter")
+	fmt.Fprintln(w, "# HELP socks5h_route_errors_total Errors by route and error type.")
+	fmt.Fprintln(w, "# TYPE socks5h_route_errors_total counter")
 	for route, buckets := range s.stats.All() {
 		var total stats.RouteHourlyStats
 		for _, b := range buckets {
@@ -100,23 +110,60 @@ func (s *Server) metrics(w http.ResponseWriter, _ *http.Request) {
 			total.Upstream5xxCount += b.Upstream5xxCount
 			total.ProxyErrorCount += b.ProxyErrorCount
 			total.TimeoutCount += b.TimeoutCount
+			total.Status1xxCount += b.Status1xxCount
+			total.Status2xxCount += b.Status2xxCount
+			total.Status3xxCount += b.Status3xxCount
+			total.Status4xxCount += b.Status4xxCount
+			total.Status5xxCount += b.Status5xxCount
+			if len(b.ErrorTypeCounts) > 0 {
+				if total.ErrorTypeCounts == nil {
+					total.ErrorTypeCounts = map[string]uint64{}
+				}
+				for errorType, count := range b.ErrorTypeCounts {
+					total.ErrorTypeCounts[errorType] += count
+				}
+			}
 		}
-		fmt.Fprintf(w, "socks5h_route_requests_total{route=%q} %d\n", route, total.RequestCount)
-		fmt.Fprintf(w, "socks5h_route_success_total{route=%q} %d\n", route, total.SuccessCount)
-		fmt.Fprintf(w, "socks5h_route_failure_total{route=%q} %d\n", route, total.FailureCount)
-		fmt.Fprintf(w, "socks5h_route_upstream_4xx_total{route=%q} %d\n", route, total.Upstream4xxCount)
-		fmt.Fprintf(w, "socks5h_route_upstream_5xx_total{route=%q} %d\n", route, total.Upstream5xxCount)
+		fmt.Fprintf(w, "socks5h_route_requests_total{route=%q} %d\n", prometheusLabel(route), total.RequestCount)
+		fmt.Fprintf(w, "socks5h_route_success_total{route=%q} %d\n", prometheusLabel(route), total.SuccessCount)
+		fmt.Fprintf(w, "socks5h_route_failure_total{route=%q} %d\n", prometheusLabel(route), total.FailureCount)
+		fmt.Fprintf(w, "socks5h_route_upstream_4xx_total{route=%q} %d\n", prometheusLabel(route), total.Upstream4xxCount)
+		fmt.Fprintf(w, "socks5h_route_upstream_5xx_total{route=%q} %d\n", prometheusLabel(route), total.Upstream5xxCount)
+		fmt.Fprintf(w, "socks5h_route_status_class_total{route=%q,status_class=%q} %d\n", prometheusLabel(route), "1xx", total.Status1xxCount)
+		fmt.Fprintf(w, "socks5h_route_status_class_total{route=%q,status_class=%q} %d\n", prometheusLabel(route), "2xx", total.Status2xxCount)
+		fmt.Fprintf(w, "socks5h_route_status_class_total{route=%q,status_class=%q} %d\n", prometheusLabel(route), "3xx", total.Status3xxCount)
+		fmt.Fprintf(w, "socks5h_route_status_class_total{route=%q,status_class=%q} %d\n", prometheusLabel(route), "4xx", total.Status4xxCount)
+		fmt.Fprintf(w, "socks5h_route_status_class_total{route=%q,status_class=%q} %d\n", prometheusLabel(route), "5xx", total.Status5xxCount)
+		for errorType, count := range total.ErrorTypeCounts {
+			fmt.Fprintf(w, "socks5h_route_errors_total{route=%q,error_type=%q} %d\n", prometheusLabel(route), prometheusLabel(errorType), count)
+		}
 	}
+	fmt.Fprintln(w, "# HELP socks5h_proxy_available Proxy availability by group and proxy.")
+	fmt.Fprintln(w, "# TYPE socks5h_proxy_available gauge")
+	fmt.Fprintln(w, "# HELP socks5h_proxy_selected_total Proxy selection count.")
+	fmt.Fprintln(w, "# TYPE socks5h_proxy_selected_total counter")
+	fmt.Fprintln(w, "# HELP socks5h_proxy_request_success_total Proxy successful request count.")
+	fmt.Fprintln(w, "# TYPE socks5h_proxy_request_success_total counter")
+	fmt.Fprintln(w, "# HELP socks5h_proxy_request_failure_total Proxy failed request count.")
+	fmt.Fprintln(w, "# TYPE socks5h_proxy_request_failure_total counter")
+	fmt.Fprintln(w, "# HELP socks5h_health_check_latency_ms Last health check latency in milliseconds.")
+	fmt.Fprintln(w, "# TYPE socks5h_health_check_latency_ms gauge")
+	fmt.Fprintln(w, "# HELP socks5h_health_check_success_total Health check success count.")
+	fmt.Fprintln(w, "# TYPE socks5h_health_check_success_total counter")
+	fmt.Fprintln(w, "# HELP socks5h_health_check_failure_total Health check failure count.")
+	fmt.Fprintln(w, "# TYPE socks5h_health_check_failure_total counter")
 	for _, p := range s.proxies.Snapshots() {
 		available := 0
 		if p.Available {
 			available = 1
 		}
-		fmt.Fprintf(w, "socks5h_proxy_available{group=%q,proxy=%q} %d\n", p.GroupName, p.Name, available)
-		fmt.Fprintf(w, "socks5h_proxy_selected_total{group=%q,proxy=%q} %d\n", p.GroupName, p.Name, p.SelectedCount)
-		fmt.Fprintf(w, "socks5h_proxy_request_success_total{group=%q,proxy=%q} %d\n", p.GroupName, p.Name, p.RequestSuccessCount)
-		fmt.Fprintf(w, "socks5h_proxy_request_failure_total{group=%q,proxy=%q} %d\n", p.GroupName, p.Name, p.RequestFailureCount)
-		fmt.Fprintf(w, "socks5h_health_check_latency_ms{group=%q,proxy=%q} %d\n", p.GroupName, p.Name, p.LastLatencyMS)
+		fmt.Fprintf(w, "socks5h_proxy_available{group=%q,proxy=%q} %d\n", prometheusLabel(p.GroupName), prometheusLabel(p.Name), available)
+		fmt.Fprintf(w, "socks5h_proxy_selected_total{group=%q,proxy=%q} %d\n", prometheusLabel(p.GroupName), prometheusLabel(p.Name), p.SelectedCount)
+		fmt.Fprintf(w, "socks5h_proxy_request_success_total{group=%q,proxy=%q} %d\n", prometheusLabel(p.GroupName), prometheusLabel(p.Name), p.RequestSuccessCount)
+		fmt.Fprintf(w, "socks5h_proxy_request_failure_total{group=%q,proxy=%q} %d\n", prometheusLabel(p.GroupName), prometheusLabel(p.Name), p.RequestFailureCount)
+		fmt.Fprintf(w, "socks5h_health_check_latency_ms{group=%q,proxy=%q} %d\n", prometheusLabel(p.GroupName), prometheusLabel(p.Name), p.LastLatencyMS)
+		fmt.Fprintf(w, "socks5h_health_check_success_total{group=%q,proxy=%q} %d\n", prometheusLabel(p.GroupName), prometheusLabel(p.Name), p.HealthSuccessCount)
+		fmt.Fprintf(w, "socks5h_health_check_failure_total{group=%q,proxy=%q} %d\n", prometheusLabel(p.GroupName), prometheusLabel(p.Name), p.HealthFailureCount)
 	}
 }
 
@@ -274,6 +321,12 @@ func clientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+func prometheusLabel(value string) string {
+	value = strings.ReplaceAll(value, "\n", " ")
+	value = strings.ReplaceAll(value, "\r", " ")
+	return value
 }
 
 func render(w http.ResponseWriter, tpl string, data any) {

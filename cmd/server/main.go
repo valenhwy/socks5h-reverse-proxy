@@ -63,6 +63,7 @@ func main() {
 
 	var servers []*http.Server
 	var listeners []net.Listener
+	var routeHandlers []*reverseproxy.Handler
 	for _, route := range cfg.Routes {
 		group := proxies.Group(route.ProxyGroup)
 		handler, err := reverseproxy.NewHandler(route, group, store, logger, cfg.Server.MaxRequestBodyBytes, globalSem, &routeStarted)
@@ -70,6 +71,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "%v\n", err)
 			os.Exit(1)
 		}
+		routeHandlers = append(routeHandlers, handler)
 		ln, err := net.Listen("tcp", route.Listen)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "listen %s: %v\n", route.Listen, err)
@@ -124,6 +126,9 @@ func main() {
 	defer cancel()
 	for _, srv := range servers {
 		_ = srv.Shutdown(ctx)
+	}
+	for _, handler := range routeHandlers {
+		handler.CloseIdleConnections()
 	}
 	checker.Stop()
 	wg.Wait()

@@ -6,8 +6,6 @@ services:
       CONFIG_PATH: /app/config.json
       ADMIN_USERNAME: ${ADMIN_USERNAME}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
-      OPENAI_API_KEY: ${OPENAI_API_KEY}
-      GEMINI_API_KEY: ${GEMINI_API_KEY}
     volumes:
       - ./config.example.json:/app/config.json:ro
     ports:

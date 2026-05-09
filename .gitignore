@@ -3,3 +3,4 @@
 *.test
 coverage.out
 .env
+config.json

@@ -2,6 +2,8 @@
 
 这是一个只支持 SOCKS5H 出站的多端口 LLM API 反代网关。每个本地监听端口绑定到配置中的固定上游域名，并使用指定 SOCKS5H 代理组访问上游，客户端不能指定任意目标 URL。
 
+本项目主要通过 vibe coding 方式开发，并经过本地配置检查和 Go 测试验证。代码和配置仍建议在生产使用前按实际网络、认证和安全策略复核。
+
 ## 功能
 
 - Go 实现，Docker 多阶段构建，最终镜像非 root 运行。
@@ -29,12 +31,17 @@
 ```bash
 export ADMIN_USERNAME=admin
 export ADMIN_PASSWORD=change-me
-export OPENAI_API_KEY=sk-xxx
-export GEMINI_API_KEY=xxx
 go run ./cmd/server -config config.example.json
 ```
 
-示例配置使用测试 SOCKS5 地址 `192.168.11.199:1080`。管理面板默认在 `http://localhost:8080/admin`。
+示例配置使用测试 SOCKS5 地址 `127.0.0.1:1080`。管理面板默认在 `http://localhost:8080/admin`。
+
+如需使用自己的配置，建议复制示例文件后修改：
+
+```bash
+cp config.example.json config.json
+go run ./cmd/server -config config.json
+```
 
 配置检查：
 
@@ -59,22 +66,24 @@ docker compose -f docker-compose.prod.example.yml up -d
 
 ## OpenAI 使用
 
-配置中的 OpenAI route 监听 `9001`，目标是 `https://api.openai.com`，并注入 `Authorization`。
+配置中的 OpenAI route 监听 `9001`，目标是 `https://api.openai.com`。默认示例配置不注入 API key，会透传客户端请求自带的 `Authorization` Header。
 
 ```bash
 export OPENAI_BASE_URL=http://localhost:9001/v1
-curl http://localhost:9001/v1/models
+curl http://localhost:9001/v1/models \
+  -H 'Authorization: Bearer sk-xxx'
 ```
 
 流式请求：
 
 ```bash
 curl -N http://localhost:9001/v1/chat/completions \
+  -H 'Authorization: Bearer sk-xxx' \
   -H 'Content-Type: application/json' \
   -d '{"model":"gpt-4.1-mini","stream":true,"messages":[{"role":"user","content":"hello"}]}'
 ```
 
-Realtime / WebSocket 请求可继续指向同一个 OpenAI route，例如路径位于 `/v1/` 下时会被转发到固定上游，并通过所选 SOCKS5H 代理建立 `101 Switching Protocols` 后的双向隧道。服务仍会注入 route 配置的 Header，并继续应用 method/path 限制。
+Realtime / WebSocket 请求可继续指向同一个 OpenAI route，例如路径位于 `/v1/` 下时会被转发到固定上游，并通过所选 SOCKS5H 代理建立 `101 Switching Protocols` 后的双向隧道。服务仍会应用已配置的 route Header 和 method/path 限制。
 
 ## 调试出口 IP
 
@@ -97,7 +106,7 @@ curl http://localhost:9001/anything -H 'X-SRP-Debug-IP: 1'
   "public_ip": "203.0.113.10",
   "proxy": {
     "name": "test-socks-openai",
-    "address": "192.168.11.199:1080"
+    "address": "127.0.0.1:1080"
   }
 }
 ```
@@ -106,7 +115,12 @@ curl http://localhost:9001/anything -H 'X-SRP-Debug-IP: 1'
 
 ## Gemini 使用
 
-Gemini route 监听 `9002`，目标是 `https://generativelanguage.googleapis.com`，并注入 `x-goog-api-key`。将 SDK 的 base URL 或 endpoint 指向 `http://localhost:9002`。
+Gemini route 监听 `9002`，目标是 `https://generativelanguage.googleapis.com`。默认示例配置不注入 API key，会透传客户端请求自带的 `x-goog-api-key` Header。将 SDK 的 base URL 或 endpoint 指向 `http://localhost:9002`。
+
+```bash
+curl http://localhost:9002/v1beta/models \
+  -H 'x-goog-api-key: xxx'
+```
 
 ## 运维
 
@@ -121,9 +135,13 @@ curl http://localhost:8080/metrics
 ## 安全提醒
 
 - 不要把 admin 暴露到公网；生产建议只监听内网地址或放在 HTTPS 反代后。
-- API key 只通过配置注入，日志和面板只显示 configured，不显示明文。
+- 如需由网关统一注入 API key，可在 route.headers 中引用环境变量；日志和面板只显示 configured，不显示明文。
 - 默认不记录 LLM 请求体和响应体，避免 prompt、文件内容、工具参数和模型输出进入日志。
 - 使用 `allowed_methods` 和 `allowed_path_prefixes` 限制 route 的上游访问边界。
+
+## 文档
+
+更完整的构建、部署和使用说明见 [docs/build_deploy_usage.md](docs/build_deploy_usage.md)。
 
 ## 常见问题
 

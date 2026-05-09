@@ -43,7 +43,7 @@ Docker Compose
 当前示例配置使用测试 SOCKS5 地址：
 
 ```text
-192.168.11.199:1080
+127.0.0.1:1080
 ```
 
 ## 3. 配置文件
@@ -85,9 +85,6 @@ route 示例：
   "sni": "api.openai.com",
   "allowed_methods": ["GET", "POST"],
   "allowed_path_prefixes": ["/v1/"],
-  "headers": {
-    "Authorization": "Bearer ${OPENAI_API_KEY}"
-  },
   "debug_header": "X-SRP-Debug-IP",
   "debug_header_value": "1",
   "timeout_ms": 120000,
@@ -99,15 +96,13 @@ route 示例：
 
 ## 4. 环境变量
 
-配置文件支持 `${VAR_NAME}` 占位符。启动时必须提供对应环境变量，否则服务会启动失败。
+配置文件支持 `${VAR_NAME}` 占位符。启动时只需要提供配置文件实际引用的环境变量；如果配置没有引用 `${OPENAI_API_KEY}` 或 `${GEMINI_API_KEY}`，则不需要设置它们。
 
 示例：
 
 ```bash
 export ADMIN_USERNAME=admin
 export ADMIN_PASSWORD=change-me
-export OPENAI_API_KEY=sk-xxx
-export GEMINI_API_KEY=xxx
 ```
 
 常用变量：
@@ -116,8 +111,24 @@ export GEMINI_API_KEY=xxx
 CONFIG_PATH       容器内配置文件路径，默认 /app/config.json
 ADMIN_USERNAME    管理面板用户名
 ADMIN_PASSWORD    管理面板密码
-OPENAI_API_KEY    OpenAI route 注入的 API key
-GEMINI_API_KEY    Gemini route 注入的 API key
+OPENAI_API_KEY    可选，仅在 route.headers 引用 ${OPENAI_API_KEY} 时用于网关注入
+GEMINI_API_KEY    可选，仅在 route.headers 引用 ${GEMINI_API_KEY} 时用于网关注入
+```
+
+默认示例配置不注入 OpenAI/Gemini API key，会透传客户端请求自带的 `Authorization` 或 `x-goog-api-key` Header。如果希望由网关统一注入 key，可以在对应 route 中添加：
+
+```json
+"headers": {
+  "Authorization": "Bearer ${OPENAI_API_KEY}"
+}
+```
+
+或：
+
+```json
+"headers": {
+  "x-goog-api-key": "${GEMINI_API_KEY}"
+}
 ```
 
 ## 5. 配置检查
@@ -142,8 +153,6 @@ docker build -t socks5h-reverse-proxy:latest .
 docker run --rm \
   -e ADMIN_USERNAME=admin \
   -e ADMIN_PASSWORD=change-me \
-  -e OPENAI_API_KEY=test \
-  -e GEMINI_API_KEY=test \
   -v "$PWD/config.example.json:/app/config.json:ro" \
   socks5h-reverse-proxy:latest \
   -config-check
@@ -154,8 +163,6 @@ docker run --rm \
 ```bash
 export ADMIN_USERNAME=admin
 export ADMIN_PASSWORD=change-me
-export OPENAI_API_KEY=sk-xxx
-export GEMINI_API_KEY=xxx
 
 go run ./cmd/server -config config.example.json
 ```
@@ -229,8 +236,6 @@ docker build -t socks5h-reverse-proxy:latest .
 ```bash
 export ADMIN_USERNAME=admin
 export ADMIN_PASSWORD='replace-with-strong-password'
-export OPENAI_API_KEY='sk-xxx'
-export GEMINI_API_KEY='xxx'
 ```
 
 启动：
@@ -266,16 +271,21 @@ http://localhost:9001
 https://api.openai.com
 ```
 
-配置会自动注入：
-
-```text
-Authorization: Bearer ${OPENAI_API_KEY}
-```
-
-查询模型：
+默认示例配置不注入 API key，客户端需要按 OpenAI 原有方式发送 `Authorization` Header。使用 curl 时示例：
 
 ```bash
-curl http://localhost:9001/v1/models
+curl http://localhost:9001/v1/models \
+  -H 'Authorization: Bearer sk-xxx'
+```
+
+OpenAI SDK 通常会使用客户端进程中的 `OPENAI_API_KEY` 生成请求 Header；该变量不需要提供给反代服务进程。
+
+如果希望由网关统一注入 key，可以在 OpenAI route 中添加：
+
+```json
+"headers": {
+  "Authorization": "Bearer ${OPENAI_API_KEY}"
+}
 ```
 
 OpenAI SDK 可设置：
@@ -288,6 +298,7 @@ export OPENAI_BASE_URL=http://localhost:9001/v1
 
 ```bash
 curl -N http://localhost:9001/v1/chat/completions \
+  -H 'Authorization: Bearer sk-xxx' \
   -H 'Content-Type: application/json' \
   -d '{"model":"gpt-4.1-mini","stream":true,"messages":[{"role":"user","content":"hello"}]}'
 ```
@@ -304,7 +315,7 @@ curl -N http://localhost:9001/v1/chat/completions \
 仍使用 SOCKS5H 代理组
 仍覆盖 Host Header
 仍设置 TLS SNI
-仍注入 route.headers
+仍应用已配置的 route.headers
 仍执行 method/path 限制
 不做任意目标代理
 ```
@@ -323,16 +334,19 @@ http://localhost:9002
 https://generativelanguage.googleapis.com
 ```
 
-配置会自动注入：
-
-```text
-x-goog-api-key: ${GEMINI_API_KEY}
-```
-
-示例：
+默认示例配置不注入 API key，客户端需要按 Gemini 原有方式发送 `x-goog-api-key` Header 或使用 SDK 自己的认证配置。使用 curl 时示例：
 
 ```bash
-curl http://localhost:9002/v1beta/models
+curl http://localhost:9002/v1beta/models \
+  -H 'x-goog-api-key: xxx'
+```
+
+如果希望由网关统一注入 key，可以在 Gemini route 中添加：
+
+```json
+"headers": {
+  "x-goog-api-key": "${GEMINI_API_KEY}"
+}
 ```
 
 如果 SDK 支持自定义 endpoint 或 base URL，将其指向 `http://localhost:9002`。
@@ -364,7 +378,7 @@ curl http://localhost:9001/anything -H 'X-SRP-Debug-IP: 1'
   "public_ip": "203.0.113.10",
   "proxy": {
     "name": "test-socks-openai",
-    "address": "192.168.11.199:1080"
+    "address": "127.0.0.1:1080"
   }
 }
 ```
@@ -496,7 +510,7 @@ admin.listen 绑定内网地址或 localhost
 管理面板放在 HTTPS 反向代理后
 使用强 ADMIN_PASSWORD
 不要把 config.json 中的密钥提交到 Git
-API key 使用环境变量注入
+如果需要网关统一注入 API key，可在 route.headers 中使用环境变量
 保留 log_request_body=false
 保留 log_response_body=false
 使用 allowed_methods 和 allowed_path_prefixes 限制 route 边界
@@ -525,6 +539,8 @@ missing required environment variable: OPENAI_API_KEY
 ```bash
 export OPENAI_API_KEY=sk-xxx
 ```
+
+或者从配置文件中删除引用 `${OPENAI_API_KEY}` 的 `route.headers`，改为由客户端请求携带认证 Header。
 
 配置校验失败：
 
@@ -589,8 +605,6 @@ go test ./...
 
 export ADMIN_USERNAME=admin
 export ADMIN_PASSWORD=change-me
-export OPENAI_API_KEY=test
-export GEMINI_API_KEY=test
 
 go run ./cmd/server -config config.example.json -config-check
 
@@ -603,8 +617,6 @@ docker run --rm --read-only --cap-drop ALL \
   --security-opt no-new-privileges:true \
   -e ADMIN_USERNAME=admin \
   -e ADMIN_PASSWORD=change-me \
-  -e OPENAI_API_KEY=test \
-  -e GEMINI_API_KEY=test \
   -v "$PWD/config.example.json:/app/config.json:ro" \
   socks5h-reverse-proxy:latest \
   -config-check
@@ -623,7 +635,8 @@ curl http://localhost:8080/metrics
 检查 OpenAI route：
 
 ```bash
-curl -i http://localhost:9001/v1/models
+curl -i http://localhost:9001/v1/models \
+  -H 'Authorization: Bearer sk-xxx'
 ```
 
 如果使用测试 key，上游返回 `401 invalid_api_key` 也说明链路已经到达 OpenAI。

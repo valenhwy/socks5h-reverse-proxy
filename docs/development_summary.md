@@ -232,7 +232,7 @@ docker run --rm ... socks5h-reverse-proxy:test -config-check
 真实 SOCKS5H 连通性验证：
 
 ```bash
-curl -I --socks5-hostname 192.168.11.199:1080 https://www.google.com/generate_204
+curl -I --socks5-hostname 127.0.0.1:1080 https://www.google.com/generate_204
 ```
 
 结果：返回 `204`，说明测试 SOCKS5 可用。
